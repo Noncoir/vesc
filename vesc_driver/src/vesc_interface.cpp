@@ -30,49 +30,169 @@
 
 #include "vesc_driver/vesc_interface.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #include "vesc_driver/vesc_packet_factory.hpp"
-#include "serial_driver/serial_driver.hpp"
 
 namespace vesc_driver
 {
 
+namespace
+{
+
+/**
+ * Raw 115200 8N1 serial port with hardware flow control.
+ *
+ * One thread may read while others write. Close the port only after the reading thread ended.
+ */
+class SerialPort
+{
+public:
+  SerialPort() = default;
+  SerialPort(const SerialPort &) = delete;
+  SerialPort & operator=(const SerialPort &) = delete;
+  ~SerialPort() {close();}
+
+  void open(const std::string & port)
+  {
+    const int fd = ::open(port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+      throw std::system_error(errno, std::generic_category(), "open");
+    }
+    termios options{};
+    bool configured = ::tcgetattr(fd, &options) == 0;
+    if (configured) {
+      ::cfmakeraw(&options);
+      options.c_cflag &= ~(CSTOPB | PARENB);
+      options.c_cflag |= CLOCAL | CREAD | CRTSCTS;
+      options.c_cc[VMIN] = 0;
+      options.c_cc[VTIME] = 0;
+      configured = ::cfsetspeed(&options, B115200) == 0 &&
+        ::tcsetattr(fd, TCSANOW, &options) == 0 && ::tcflush(fd, TCIOFLUSH) == 0;
+    }
+    if (!configured) {
+      const int error = errno;
+      ::close(fd);
+      throw std::system_error(error, std::generic_category(), "configure");
+    }
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    fd_ = fd;
+    connected_ = true;
+  }
+
+  void close()
+  {
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    connected_ = false;
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  /// False when closed, and after the device disappeared.
+  bool isConnected() const {return connected_;}
+
+  /**
+   * Waits up to 100 ms for data. Returns the number of bytes read, 0 on timeout.
+   *
+   * @throw std::system_error when the device failed; the port is then no longer connected.
+   */
+  size_t read(std::vector<uint8_t> & buffer)
+  {
+    if (!waitFor(POLLIN)) {
+      return 0;
+    }
+    const ssize_t count = ::read(fd_, buffer.data(), buffer.size());
+    if (count > 0) {
+      return static_cast<size_t>(count);
+    }
+    if (count < 0 && (errno == EAGAIN || errno == EINTR)) {
+      return 0;
+    }
+    // A readable port without data means that the device hung up.
+    fail(count < 0 ? errno : EIO, "read");
+  }
+
+  /**
+   * Writes all the data.
+   *
+   * @throw std::system_error when the device failed or took no data for 100 ms.
+   */
+  void write(const std::vector<uint8_t> & data)
+  {
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    if (!connected_) {
+      throw std::system_error(ENOTCONN, std::generic_category(), "write");
+    }
+    size_t written = 0;
+    while (written < data.size()) {
+      if (!waitFor(POLLOUT)) {
+        throw std::system_error(ETIMEDOUT, std::generic_category(), "write");
+      }
+      const ssize_t count = ::write(fd_, data.data() + written, data.size() - written);
+      if (count >= 0) {
+        written += static_cast<size_t>(count);
+      } else if (errno != EAGAIN && errno != EINTR) {
+        fail(errno, "write");
+      }
+    }
+  }
+
+private:
+  static constexpr int TIMEOUT_MS = 100;
+
+  bool waitFor(int16_t events)
+  {
+    pollfd descriptor{fd_, events, 0};
+    const int ready = ::poll(&descriptor, 1, TIMEOUT_MS);
+    if (ready < 0 && errno != EINTR) {
+      fail(errno, "poll");
+    }
+    return ready > 0;
+  }
+
+  [[noreturn]] void fail(int error, const char * operation)
+  {
+    connected_ = false;
+    throw std::system_error(error, std::generic_category(), operation);
+  }
+
+  int fd_{-1};
+  std::atomic<bool> connected_{false};
+  std::mutex write_mutex_;
+};
+
+}  // namespace
+
 class VescInterface::Impl
 {
 public:
-  Impl()
-  : owned_ctx{new IoContext(2)},
-    serial_driver_{new drivers::serial_driver::SerialDriver(*owned_ctx)}
-  {}
   void packet_creation_thread();
-  void on_configure();
-  void connect(const std::string & port);
 
-  bool packet_thread_run_;
+  std::atomic<bool> packet_thread_run_{false};
   std::unique_ptr<std::thread> packet_thread_;
   PacketHandlerFunction packet_handler_;
   ErrorHandlerFunction error_handler_;
-  std::unique_ptr<drivers::serial_driver::SerialPortConfig> device_config_;
-  std::string device_name_;
-  std::unique_ptr<IoContext> owned_ctx{};
-  std::unique_ptr<drivers::serial_driver::SerialDriver> serial_driver_;
-
-  ~Impl()
-  {
-    if (owned_ctx) {
-      owned_ctx->waitForExit();
-    }
-  }
+  SerialPort port_;
 
 private:
   std::vector<uint8_t> buffer_;
@@ -80,9 +200,15 @@ private:
 
 void VescInterface::Impl::packet_creation_thread()
 {
-  static auto temp_buffer = Buffer(2048, 0);
+  std::vector<uint8_t> temp_buffer(2048, 0);
   while (packet_thread_run_) {
-    const auto bytes_read = serial_driver_->port()->receive(temp_buffer);
+    size_t bytes_read = 0;
+    try {
+      bytes_read = port_.read(temp_buffer);
+    } catch (const std::system_error & e) {
+      error_handler_(std::string("Lost the serial port: ") + e.what());
+      return;
+    }
     buffer_.reserve(buffer_.size() + temp_buffer.size());
     buffer_.insert(buffer_.end(), temp_buffer.begin(), temp_buffer.begin() + bytes_read);
     int bytes_needed = VescFrame::VESC_MIN_FRAME_SIZE;
@@ -144,20 +270,6 @@ void VescInterface::Impl::packet_creation_thread()
   }
 }
 
-void VescInterface::Impl::connect(const std::string & port)
-{
-  uint32_t baud_rate = 115200;
-  auto fc = drivers::serial_driver::FlowControl::HARDWARE;
-  auto pt = drivers::serial_driver::Parity::NONE;
-  auto sb = drivers::serial_driver::StopBits::ONE;
-  device_config_ =
-    std::make_unique<drivers::serial_driver::SerialPortConfig>(baud_rate, fc, pt, sb);
-  serial_driver_->init_port(port, *device_config_);
-  if (!serial_driver_->port()->is_open()) {
-    serial_driver_->port()->open();
-  }
-}
-
 VescInterface::VescInterface(
   const std::string & port,
   const PacketHandlerFunction & packet_handler,
@@ -199,7 +311,7 @@ void VescInterface::connect(const std::string & port)
 
   // connect to serial port
   try {
-    impl_->connect(port);
+    impl_->port_.open(port);
   } catch (const std::exception & e) {
     std::stringstream ss;
     ss << "Failed to open the serial port " << port << " to the VESC. " << e.what();
@@ -217,28 +329,27 @@ void VescInterface::disconnect()
 {
   // todo - mutex?
 
-  if (isConnected()) {
-    // bring down read thread
+  // The thread also needs a join when the device disappeared.
+  if (impl_->packet_thread_) {
     impl_->packet_thread_run_ = false;
-    requestFWVersion();
     impl_->packet_thread_->join();
-    impl_->serial_driver_->port()->close();
+    impl_->packet_thread_.reset();
   }
+  impl_->port_.close();
 }
 
 bool VescInterface::isConnected() const
 {
-  auto port = impl_->serial_driver_->port();
-  if (port) {
-    return port->is_open();
-  } else {
-    return false;
-  }
+  return impl_->port_.isConnected();
 }
 
 void VescInterface::send(const VescPacket & packet)
 {
-  impl_->serial_driver_->port()->async_send(packet.frame());
+  try {
+    impl_->port_.write(packet.frame());
+  } catch (const std::system_error & e) {
+    impl_->error_handler_(std::string("Failed to send to the VESC: ") + e.what());
+  }
 }
 
 void VescInterface::requestFWVersion()
