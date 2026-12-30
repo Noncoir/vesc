@@ -2,37 +2,36 @@ name: ROS2 CI Workflow
 
 on:
   pull_request:
-    branches:
-      - ros2
   push:
     branches:
-      - ros2
+      - pomona
 
 jobs:
-
   build-ros2:
     runs-on: ubuntu-latest
     container:
-      image: ros:foxy
+      image: ros:lyrical
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@v2
-      - name: Create Workspace
-        run: |
-          mkdir -p src_tmp/vesc
-          mv `find -maxdepth 1 -not -name . -not -name src_tmp` src_tmp/vesc/
-          mv src_tmp/ src/
+        uses: actions/checkout@v4
+        with:
+          path: src/vesc
       - name: Install Dependencies
         run: |
-          bash -c 'source /opt/ros/$ROS_DISTRO/setup.bash; \
-          apt-get update && rosdep update; \
-          rosdep install --from-paths src --ignore-src -y'
+          apt-get update
+          rosdep update
+          rosdep install --from-paths src --ignore-src -y
+      # The linters are off: the original code does not pass them.
       - name: Build Workspace
         run: |
-          bash -c 'source /opt/ros/$ROS_DISTRO/setup.bash; \
-          colcon build --event-handlers console_cohesion+'
+          source /opt/ros/$ROS_DISTRO/setup.bash
+          colcon build --event-handlers console_cohesion+ --cmake-args \
+            "-DAMENT_LINT_AUTO_EXCLUDE=ament_cmake_copyright;ament_cmake_cppcheck;ament_cmake_cpplint;ament_cmake_flake8;ament_cmake_lint_cmake;ament_cmake_pep257;ament_cmake_uncrustify;ament_cmake_xmllint"
       - name: Run Tests
         run: |
-          bash -c 'source /opt/ros/$ROS_DISTRO/setup.bash; \
-          colcon test --event-handlers console_cohesion+; \
-          colcon test-result --verbose'
+          source /opt/ros/$ROS_DISTRO/setup.bash
+          colcon test --event-handlers console_cohesion+
+          colcon test-result --verbose

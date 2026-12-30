@@ -47,6 +47,14 @@ ament_auto_add_executable(
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+
+  # Every test/test_*.py, against a simulated VESC.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_vesc_driver test
+    TIMEOUT 180
+    ENV VESC_DRIVER_NODE=$<TARGET_FILE:${PROJECT_NAME}_node>
+    APPEND_LIBRARY_DIRS $<TARGET_FILE_DIR:${PROJECT_NAME}>
+  )
 endif()
 
 ament_auto_package(
