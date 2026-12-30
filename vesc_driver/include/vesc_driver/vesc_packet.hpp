@@ -173,6 +173,12 @@ public:
   double  temp_mos3() const;
   double  avg_vd() const;
   double  avg_vq()  const;
+  /** The VESC released the motor, because the commands stopped. */
+  bool    has_timeout() const;
+  bool    kill_switch_active() const;
+
+private:
+  uint8_t status() const;
 };
 
 class VescPacketRequestValues : public VescPacket

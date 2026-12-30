@@ -31,6 +31,7 @@
 #ifndef VESC_DRIVER__VESC_DRIVER_HPP_
 #define VESC_DRIVER__VESC_DRIVER_HPP_
 
+#include <diagnostic_updater/diagnostic_updater.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_msgs/msg/float64.hpp>
@@ -38,8 +39,10 @@
 #include <vesc_msgs/msg/vesc_state_stamped.hpp>
 #include <vesc_msgs/msg/vesc_imu.hpp>
 #include <vesc_msgs/msg/vesc_imu_stamped.hpp>
+#include <chrono>
 #include <experimental/optional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "vesc_driver/vesc_interface.hpp"
@@ -103,6 +106,18 @@ private:
   rclcpp::SubscriptionBase::SharedPtr position_sub_;
   rclcpp::SubscriptionBase::SharedPtr servo_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
+
+  // diagnostics
+  diagnostic_updater::Updater updater_{this};
+  std::chrono::steady_clock::time_point start_time_{std::chrono::steady_clock::now()};
+  std::mutex telemetry_mutex_;          ///< for the next two, which the reading thread writes
+  std::shared_ptr<VescPacketValues const> last_values_;
+  std::chrono::steady_clock::time_point last_values_time_;
+  int fault_{0};                        ///< fault code in the last telemetry
+  int last_fault_{0};                   ///< last fault code other than 0
+  std::chrono::steady_clock::time_point last_fault_time_;
+  void checkFault();
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & status);
 
   // driver modes (possible states)
   typedef enum
