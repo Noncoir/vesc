@@ -31,6 +31,15 @@ def test_stops_after_another_motor_command(vesc, start_driver, ros):
     assert ros.wait(lambda: vesc.sent(COMM_SET_RPM) == [0])
 
 
+def test_no_second_stop_after_speed_zero(vesc, driver, ros):
+    speed = ros.publisher(Float64, 'commands/motor/speed')
+    for value in (3000.0, 0.0):
+        speed.publish(Float64(data=value))
+    ros.spin(0.8)
+    assert vesc.sent(COMM_SET_RPM) == [3000, 0]
+    assert 'stopping the motor' not in driver.log()
+
+
 def test_steering_does_not_count(vesc, driver, ros):
     servo = ros.publisher(Float64, 'commands/servo/position')
     servo.publish(Float64(data=0.5))

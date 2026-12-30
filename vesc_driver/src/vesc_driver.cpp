@@ -340,8 +340,12 @@ void VescDriver::brakeCallback(const Float64::SharedPtr brake)
 void VescDriver::speedCallback(const Float64::SharedPtr speed)
 {
   if (driver_mode_ == MODE_OPERATING && isFinite("speed", speed->data)) {
-    vesc_.setSpeed(speed_limit_.clip(speed->data));
+    const double speed_clipped = speed_limit_.clip(speed->data);
+    vesc_.setSpeed(speed_clipped);
     motorCommanded();
+    if (speed_clipped == 0.0) {
+      motor_active_ = false;  // already a stop
+    }
   }
 }
 
