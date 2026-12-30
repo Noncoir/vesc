@@ -90,6 +90,9 @@ private:
   CommandLimit position_limit_;
   CommandLimit servo_limit_;
 
+  /** Returns false, and logs an error, for NaN and infinity. Clipping lets NaN through. */
+  bool isFinite(const char * name, double value);
+
   // ROS services
   rclcpp::Publisher<VescStateStamped>::SharedPtr state_pub_;
   rclcpp::Publisher<VescImuStamped>::SharedPtr imu_pub_;
