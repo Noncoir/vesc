@@ -49,6 +49,8 @@ using std_msgs::msg::Float64;
 using vesc_msgs::msg::VescStateStamped;
 using sensor_msgs::msg::Imu;
 
+constexpr double STANDARD_GRAVITY = 9.80665;  // m/s^2
+
 VescDriver::VescDriver(const rclcpp::NodeOptions & options)
 : rclcpp::Node("vesc_driver", options),
   vesc_(
@@ -81,6 +83,8 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   state_pub_ = create_publisher<VescStateStamped>("sensors/core", rclcpp::QoS{10});
   imu_pub_ = create_publisher<VescImuStamped>("sensors/imu", rclcpp::QoS{10});
   imu_std_pub_ = create_publisher<Imu>("sensors/imu/raw", rclcpp::QoS{10});
+  // frame of the VESC's axes, for both IMU messages
+  imu_frame_ = declare_parameter<std::string>("imu_frame", "vesc_imu");
 
   // since vesc state does not include the servo position, publish the commanded
   // servo position as a "sensor"
@@ -208,7 +212,8 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     auto imu_msg = VescImuStamped();
     auto std_imu_msg = Imu();
     imu_msg.header.stamp = now();
-    std_imu_msg.header.stamp = now();
+    imu_msg.header.frame_id = imu_frame_;
+    std_imu_msg.header = imu_msg.header;
 
     imu_msg.imu.ypr.x = imuData->roll();
     imu_msg.imu.ypr.y = imuData->pitch();
@@ -231,13 +236,14 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     imu_msg.imu.orientation.y = imuData->q_y();
     imu_msg.imu.orientation.z = imuData->q_z();
 
-    std_imu_msg.linear_acceleration.x = imuData->acc_x();
-    std_imu_msg.linear_acceleration.y = imuData->acc_y();
-    std_imu_msg.linear_acceleration.z = imuData->acc_z();
+    // sensor_msgs/Imu is in m/s^2 and rad/s; the VESC reports g and deg/s
+    std_imu_msg.linear_acceleration.x = imuData->acc_x() * STANDARD_GRAVITY;
+    std_imu_msg.linear_acceleration.y = imuData->acc_y() * STANDARD_GRAVITY;
+    std_imu_msg.linear_acceleration.z = imuData->acc_z() * STANDARD_GRAVITY;
 
-    std_imu_msg.angular_velocity.x = imuData->gyr_x();
-    std_imu_msg.angular_velocity.y = imuData->gyr_y();
-    std_imu_msg.angular_velocity.z = imuData->gyr_z();
+    std_imu_msg.angular_velocity.x = imuData->gyr_x() * M_PI / 180.0;
+    std_imu_msg.angular_velocity.y = imuData->gyr_y() * M_PI / 180.0;
+    std_imu_msg.angular_velocity.z = imuData->gyr_z() * M_PI / 180.0;
 
     std_imu_msg.orientation.w = imuData->q_w();
     std_imu_msg.orientation.x = imuData->q_x();
