@@ -38,6 +38,7 @@
 #include <cmath>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace vesc_driver
@@ -51,10 +52,6 @@ using sensor_msgs::msg::Imu;
 
 VescDriver::VescDriver(const rclcpp::NodeOptions & options)
 : rclcpp::Node("vesc_driver", options),
-  vesc_(
-    std::string(),
-    std::bind(&VescDriver::vescPacketCallback, this, _1),
-    std::bind(&VescDriver::vescErrorCallback, this, _1)),
   duty_cycle_limit_(this, "duty_cycle", -1.0, 1.0),
   current_limit_(this, "current"),
   brake_limit_(this, "brake"),
@@ -63,19 +60,14 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   servo_limit_(this, "servo", 0.0, 1.0),
   driver_mode_(MODE_INITIALIZING),
   fw_version_major_(-1),
-  fw_version_minor_(-1)
+  fw_version_minor_(-1),
+  vesc_(
+    std::string(),
+    std::bind(&VescDriver::vescPacketCallback, this, _1),
+    std::bind(&VescDriver::vescErrorCallback, this, _1))
 {
   // get vesc serial port address
   std::string port = declare_parameter<std::string>("port", "");
-
-  // attempt to connect to the serial port
-  try {
-    vesc_.connect(port);
-  } catch (SerialException e) {
-    RCLCPP_FATAL(get_logger(), "Failed to connect to the VESC, %s.", e.what());
-    rclcpp::shutdown();
-    return;
-  }
 
   // create vesc state (telemetry) publisher
   state_pub_ = create_publisher<VescStateStamped>("sensors/core", rclcpp::QoS{10});
@@ -86,6 +78,10 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   // servo position as a "sensor"
   servo_sensor_pub_ = create_publisher<Float64>(
     "sensors/servo_position_command", rclcpp::QoS{10});
+
+  // Connect after creating the publishers: the first packet can arrive at once. Throws a
+  // SerialException on failure.
+  vesc_.connect(port);
 
   // subscribe to motor and servo command topics
   duty_cycle_sub_ = create_subscription<Float64>(
@@ -124,9 +120,7 @@ void VescDriver::timerCallback()
 {
   // VESC interface should not unexpectedly disconnect, but test for it anyway
   if (!vesc_.isConnected()) {
-    RCLCPP_FATAL(get_logger(), "Unexpectedly disconnected from serial port.");
-    rclcpp::shutdown();
-    return;
+    throw std::runtime_error("Unexpectedly disconnected from the serial port.");
   }
 
   /*

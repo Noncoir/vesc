@@ -32,6 +32,8 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -77,6 +79,13 @@ public:
     if (fd < 0) {
       throw std::system_error(errno, std::generic_category(), "open");
     }
+    // One program at a time: a second one would take some of the answers. flock() also stops
+    // root, which can open a port in exclusive mode.
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0 || ::ioctl(fd, TIOCEXCL) != 0) {
+      const int error = errno == EWOULDBLOCK ? EBUSY : errno;
+      ::close(fd);
+      throw std::system_error(error, std::generic_category(), "lock");
+    }
     termios options{};
     bool configured = ::tcgetattr(fd, &options) == 0;
     if (configured) {
@@ -103,6 +112,7 @@ public:
     std::lock_guard<std::mutex> lock(write_mutex_);
     connected_ = false;
     if (fd_ >= 0) {
+      ::ioctl(fd_, TIOCNXCL);  // The mode stays while another program holds the port open.
       ::close(fd_);
       fd_ = -1;
     }

@@ -142,7 +142,7 @@ public:
   explicit SerialException(const char * description)
   {
     std::stringstream ss;
-    ss << "SerialException " << description << " failed.";
+    ss << description;
     e_what_ = ss.str();
   }
   SerialException(const SerialException & other)

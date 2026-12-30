@@ -58,11 +58,15 @@ class VescDriver
   : public rclcpp::Node
 {
 public:
+  /**
+   * Connects to the VESC.
+   *
+   * @throw SerialException when the port cannot be opened. While the node spins, its timer throws
+   * std::runtime_error when the port is lost.
+   */
   explicit VescDriver(const rclcpp::NodeOptions & options);
 
 private:
-  // interface to the VESC
-  VescInterface vesc_;
   void vescPacketCallback(const std::shared_ptr<VescPacket const> & packet);
   void vescErrorCallback(const std::string & error);
 
@@ -125,6 +129,10 @@ private:
   void servoCallback(const Float64::SharedPtr servo);
   void speedCallback(const Float64::SharedPtr speed);
   void timerCallback();
+
+  // Interface to the VESC. The last member: its thread calls vescPacketCallback, so it must end
+  // before the publishers are destroyed.
+  VescInterface vesc_;
 };
 
 }  // namespace vesc_driver
