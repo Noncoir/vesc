@@ -60,6 +60,9 @@ class VescDriver
 public:
   explicit VescDriver(const rclcpp::NodeOptions & options);
 
+  /** Stops the motor if a motor command is still active. */
+  ~VescDriver() override;
+
 private:
   // interface to the VESC
   VescInterface vesc_;
@@ -119,6 +122,16 @@ private:
   driver_mode_t driver_mode_;           ///< driver state machine mode (state)
   int fw_version_major_;                ///< firmware major version reported by vesc
   int fw_version_minor_;                ///< firmware minor version reported by vesc
+
+  // stop when the motor commands stop
+  double command_timeout_;              ///< in s, 0 is off
+  bool motor_active_{false};            ///< a motor command was sent, and no stop after it
+  /** Unlike the node's clock, it does not jump or follow simulation time. */
+  rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
+  rclcpp::Time last_motor_command_{0, 0, RCL_STEADY_TIME};
+  void motorCommanded();
+  /** Brakes with the speed controller. Below its minimum speed the VESC releases the motor. */
+  void stopMotor();
 
   // ROS callbacks
   void brakeCallback(const Float64::SharedPtr brake);

@@ -38,6 +38,7 @@
 #include <cmath>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace vesc_driver
@@ -65,6 +66,11 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   fw_version_major_(-1),
   fw_version_minor_(-1)
 {
+  command_timeout_ = declare_parameter<double>("command_timeout", 0.5);
+  if (!std::isfinite(command_timeout_) || command_timeout_ < 0.0) {
+    throw std::invalid_argument("Parameter command_timeout must be 0 (off) or above.");
+  }
+
   // get vesc serial port address
   std::string port = declare_parameter<std::string>("port", "");
 
@@ -107,13 +113,19 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   timer_ = create_wall_timer(20ms, std::bind(&VescDriver::timerCallback, this));
 }
 
+VescDriver::~VescDriver()
+{
+  if (motor_active_) {
+    stopMotor();
+  }
+}
+
 /* TODO or TO-THINKABOUT LIST
   - what should we do on startup? send brake or zero command?
   - what to do if the vesc interface gives an error?
   - check version number against know compatable?
   - should we wait until we receive telemetry before sending commands?
   - should we track the last motor command
-  - what to do if no motor command received recently?
   - what to do if no servo command received recently?
   - what is the motor safe off state (0 current?)
   - what to do if a command parameter is out of range, ignore?
@@ -144,6 +156,11 @@ void VescDriver::timerCallback()
       driver_mode_ = MODE_OPERATING;
     }
   } else if (driver_mode_ == MODE_OPERATING) {
+    const double age = (steady_clock_.now() - last_motor_command_).seconds();
+    if (motor_active_ && command_timeout_ > 0.0 && age > command_timeout_) {
+      RCLCPP_WARN(get_logger(), "No motor command for %.2f s, stopping the motor.", age);
+      stopMotor();
+    }
     // poll for vesc state (telemetry)
     vesc_.requestState();
     // poll for vesc imu
@@ -152,6 +169,18 @@ void VescDriver::timerCallback()
     // unknown mode, how did that happen?
     assert(false && "unknown driver mode");
   }
+}
+
+void VescDriver::motorCommanded()
+{
+  motor_active_ = true;
+  last_motor_command_ = steady_clock_.now();
+}
+
+void VescDriver::stopMotor()
+{
+  motor_active_ = false;
+  vesc_.setSpeed(0.0);
 }
 
 void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & packet)
@@ -272,6 +301,7 @@ void VescDriver::dutyCycleCallback(const Float64::SharedPtr duty_cycle)
 {
   if (driver_mode_ == MODE_OPERATING && isFinite("duty_cycle", duty_cycle->data)) {
     vesc_.setDutyCycle(duty_cycle_limit_.clip(duty_cycle->data));
+    motorCommanded();
   }
 }
 
@@ -284,6 +314,7 @@ void VescDriver::currentCallback(const Float64::SharedPtr current)
 {
   if (driver_mode_ == MODE_OPERATING && isFinite("current", current->data)) {
     vesc_.setCurrent(current_limit_.clip(current->data));
+    motorCommanded();
   }
 }
 
@@ -296,6 +327,7 @@ void VescDriver::brakeCallback(const Float64::SharedPtr brake)
 {
   if (driver_mode_ == MODE_OPERATING && isFinite("brake", brake->data)) {
     vesc_.setBrake(brake_limit_.clip(brake->data));
+    motorCommanded();
   }
 }
 
@@ -308,7 +340,12 @@ void VescDriver::brakeCallback(const Float64::SharedPtr brake)
 void VescDriver::speedCallback(const Float64::SharedPtr speed)
 {
   if (driver_mode_ == MODE_OPERATING && isFinite("speed", speed->data)) {
-    vesc_.setSpeed(speed_limit_.clip(speed->data));
+    const double speed_clipped = speed_limit_.clip(speed->data);
+    vesc_.setSpeed(speed_clipped);
+    motorCommanded();
+    if (speed_clipped == 0.0) {
+      motor_active_ = false;  // already a stop
+    }
   }
 }
 
@@ -322,6 +359,7 @@ void VescDriver::positionCallback(const Float64::SharedPtr position)
     // ROS uses radians but VESC seems to use degrees. Convert to degrees.
     double position_deg = position_limit_.clip(position->data) * 180.0 / M_PI;
     vesc_.setPosition(position_deg);
+    motorCommanded();
   }
 }
 
