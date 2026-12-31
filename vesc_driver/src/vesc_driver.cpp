@@ -37,9 +37,12 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+#include "vesc_driver/fault_names.hpp"
 
 namespace vesc_driver
 {
@@ -108,6 +111,9 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   servo_sub_ = create_subscription<Float64>(
     "commands/servo/position", rclcpp::QoS{10}, std::bind(&VescDriver::servoCallback, this, _1));
 
+  updater_.setHardwareID(port);
+  updater_.add("VESC", this, &VescDriver::diagnose);
+
   // create a 50Hz timer, used for state machine & polling VESC telemetry
   timer_ = create_wall_timer(20ms, std::bind(&VescDriver::timerCallback, this));
 }
@@ -146,6 +152,11 @@ void VescDriver::timerCallback()
   if (driver_mode_ == MODE_INITIALIZING) {
     // request version number, return packet will update the internal version numbers
     vesc_.requestFWVersion();
+    if (steady_clock_.now() - start_time_ > rclcpp::Duration(1s)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "The VESC does not answer. Commands are ignored until it does.");
+    }
     if (fw_version_major_ >= 0 && fw_version_minor_ >= 0) {
       RCLCPP_INFO(
         get_logger(), "Connected to VESC with firmware version %d.%d",
@@ -162,6 +173,7 @@ void VescDriver::timerCallback()
     vesc_.requestState();
     // poll for vesc imu
     vesc_.requestImuData();
+    checkFault();
   } else {
     // unknown mode, how did that happen?
     assert(false && "unknown driver mode");
@@ -217,6 +229,10 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     state_msg.state.avg_vq = values->avg_vq();
 
     state_pub_->publish(state_msg);
+
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    last_values_ = values;
+    last_values_time_ = steady_clock_.now();
   } else if (packet->name() == "FWVersion") {
     std::shared_ptr<VescPacketFWVersion const> fw_version =
       std::dynamic_pointer_cast<VescPacketFWVersion const>(packet);
@@ -286,6 +302,71 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     "%s packet received",
     packet->name().c_str()
   );
+}
+
+void VescDriver::checkFault()
+{
+  int fault = 0;
+  {
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    if (last_values_) {
+      fault = last_values_->fault_code();
+    }
+  }
+  const bool changed = fault != fault_;
+  if (changed && fault != 0) {
+    RCLCPP_ERROR(get_logger(), "VESC fault: %s", faultName(fault).c_str());
+  } else if (changed) {
+    RCLCPP_INFO(get_logger(), "The VESC fault %s is over.", faultName(fault_).c_str());
+  }
+  fault_ = fault;
+  if (fault != 0) {
+    last_fault_ = fault;
+    last_fault_time_ = steady_clock_.now();
+    if (changed) {
+      updater_.force_update();
+    }
+  }
+}
+
+void VescDriver::diagnose(diagnostic_updater::DiagnosticStatusWrapper & status)
+{
+  using diagnostic_msgs::msg::DiagnosticStatus;
+  // Without telemetry for this long, the VESC counts as silent.
+  const rclcpp::Duration TELEMETRY_TIMEOUT{500ms};
+  // The VESC clears a fault after about 0.5 s. Report it for longer, so that nobody misses it.
+  const rclcpp::Duration FAULT_HOLD{3s};
+
+  std::shared_ptr<VescPacketValues const> values;
+  rclcpp::Time values_time;
+  {
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    values = last_values_;
+    values_time = last_values_time_;
+  }
+  const rclcpp::Time now = steady_clock_.now();
+  if (!values) {
+    status.summary(DiagnosticStatus::ERROR, "No answer from the VESC");
+    return;
+  }
+  if (now - values_time > TELEMETRY_TIMEOUT) {
+    status.summary(DiagnosticStatus::ERROR, "The VESC stopped answering");
+  } else if (last_fault_ != 0 && now - last_fault_time_ < FAULT_HOLD) {
+    status.summary(DiagnosticStatus::ERROR, "Fault: " + faultName(last_fault_));
+  } else if (values->kill_switch_active()) {
+    status.summary(DiagnosticStatus::WARN, "Kill switch active");
+  } else {
+    status.summary(DiagnosticStatus::OK, "OK");
+  }
+  status.add("Last fault", faultName(last_fault_));
+  status.add("Controller temperature (deg C)", values->temp_fet());
+  status.add("Motor temperature (deg C)", values->temp_motor());
+  status.add("Input voltage (V)", values->v_in());
+  status.add("Input current (A)", values->avg_input_current());
+  status.add("Motor current (A)", values->avg_motor_current());
+  status.add("Motor released by the VESC's timeout", values->has_timeout());
+  status.add(
+    "Firmware", std::to_string(fw_version_major_) + "." + std::to_string(fw_version_minor_));
 }
 
 void VescDriver::vescErrorCallback(const std::string & error)

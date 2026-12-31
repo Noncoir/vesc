@@ -399,6 +399,21 @@ double VescPacketValues::avg_vq()  const
   return static_cast<double>(v) / 1e3;
 }
 
+bool VescPacketValues::has_timeout() const
+{
+  return status() & 1;
+}
+
+bool VescPacketValues::kill_switch_active() const
+{
+  return status() & 2;
+}
+
+uint8_t VescPacketValues::status() const
+{
+  // the last byte; older firmware does not send it
+  return std::distance(payload_.first, payload_.second) > 73 ? *(payload_.first + 73) : 0;
+}
 
 REGISTER_PACKET_TYPE(COMM_GET_VALUES, VescPacketValues)
 
