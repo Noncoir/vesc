@@ -152,7 +152,7 @@ void VescDriver::timerCallback()
   if (driver_mode_ == MODE_INITIALIZING) {
     // request version number, return packet will update the internal version numbers
     vesc_.requestFWVersion();
-    if (std::chrono::steady_clock::now() - start_time_ > 1s) {
+    if (steady_clock_.now() - start_time_ > rclcpp::Duration(1s)) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000,
         "The VESC does not answer. Commands are ignored until it does.");
@@ -232,7 +232,7 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
 
     std::lock_guard<std::mutex> lock(telemetry_mutex_);
     last_values_ = values;
-    last_values_time_ = std::chrono::steady_clock::now();
+    last_values_time_ = steady_clock_.now();
   } else if (packet->name() == "FWVersion") {
     std::shared_ptr<VescPacketFWVersion const> fw_version =
       std::dynamic_pointer_cast<VescPacketFWVersion const>(packet);
@@ -322,7 +322,7 @@ void VescDriver::checkFault()
   fault_ = fault;
   if (fault != 0) {
     last_fault_ = fault;
-    last_fault_time_ = std::chrono::steady_clock::now();
+    last_fault_time_ = steady_clock_.now();
     if (changed) {
       updater_.force_update();
     }
@@ -333,18 +333,18 @@ void VescDriver::diagnose(diagnostic_updater::DiagnosticStatusWrapper & status)
 {
   using diagnostic_msgs::msg::DiagnosticStatus;
   // Without telemetry for this long, the VESC counts as silent.
-  constexpr auto TELEMETRY_TIMEOUT = 500ms;
+  const rclcpp::Duration TELEMETRY_TIMEOUT{500ms};
   // The VESC clears a fault after about 0.5 s. Report it for longer, so that nobody misses it.
-  constexpr auto FAULT_HOLD = 3s;
+  const rclcpp::Duration FAULT_HOLD{3s};
 
   std::shared_ptr<VescPacketValues const> values;
-  std::chrono::steady_clock::time_point values_time;
+  rclcpp::Time values_time;
   {
     std::lock_guard<std::mutex> lock(telemetry_mutex_);
     values = last_values_;
     values_time = last_values_time_;
   }
-  const auto now = std::chrono::steady_clock::now();
+  const rclcpp::Time now = steady_clock_.now();
   if (!values) {
     status.summary(DiagnosticStatus::ERROR, "No answer from the VESC");
     return;
@@ -365,7 +365,8 @@ void VescDriver::diagnose(diagnostic_updater::DiagnosticStatusWrapper & status)
   status.add("Input current (A)", values->avg_input_current());
   status.add("Motor current (A)", values->avg_motor_current());
   status.add("Motor released by the VESC's timeout", values->has_timeout());
-  status.add("Firmware", std::to_string(fw_version_major_) + "." + std::to_string(fw_version_minor_));
+  status.add(
+    "Firmware", std::to_string(fw_version_major_) + "." + std::to_string(fw_version_minor_));
 }
 
 void VescDriver::vescErrorCallback(const std::string & error)

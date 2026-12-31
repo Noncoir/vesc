@@ -39,7 +39,6 @@
 #include <vesc_msgs/msg/vesc_state_stamped.hpp>
 #include <vesc_msgs/msg/vesc_imu.hpp>
 #include <vesc_msgs/msg/vesc_imu_stamped.hpp>
-#include <chrono>
 #include <experimental/optional>
 #include <memory>
 #include <mutex>
@@ -118,15 +117,18 @@ private:
   rclcpp::SubscriptionBase::SharedPtr servo_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 
+  /** Unlike the node's clock, it does not jump or follow simulation time. */
+  rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
+
   // diagnostics
   diagnostic_updater::Updater updater_{this};
-  std::chrono::steady_clock::time_point start_time_{std::chrono::steady_clock::now()};
+  rclcpp::Time start_time_{steady_clock_.now()};
   std::mutex telemetry_mutex_;          ///< for the next two, which the reading thread writes
   std::shared_ptr<VescPacketValues const> last_values_;
-  std::chrono::steady_clock::time_point last_values_time_;
+  rclcpp::Time last_values_time_{0, 0, RCL_STEADY_TIME};
   int fault_{0};                        ///< fault code in the last telemetry
   int last_fault_{0};                   ///< last fault code other than 0
-  std::chrono::steady_clock::time_point last_fault_time_;
+  rclcpp::Time last_fault_time_{0, 0, RCL_STEADY_TIME};
   void checkFault();
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & status);
 
@@ -146,8 +148,6 @@ private:
   // stop when the motor commands stop
   double command_timeout_;              ///< in s, 0 is off
   bool motor_active_{false};            ///< a motor command was sent, and no stop after it
-  /** Unlike the node's clock, it does not jump or follow simulation time. */
-  rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
   rclcpp::Time last_motor_command_{0, 0, RCL_STEADY_TIME};
   void motorCommanded();
   /** Brakes with the speed controller. Below its minimum speed the VESC releases the motor. */
