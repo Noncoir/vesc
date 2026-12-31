@@ -38,7 +38,6 @@
 #include <vesc_msgs/msg/vesc_state_stamped.hpp>
 #include <vesc_msgs/msg/vesc_imu.hpp>
 #include <vesc_msgs/msg/vesc_imu_stamped.hpp>
-#include <chrono>
 #include <experimental/optional>
 #include <memory>
 #include <string>
@@ -127,7 +126,9 @@ private:
   // stop when the motor commands stop
   double command_timeout_;              ///< in s, 0 is off
   bool motor_active_{false};            ///< a motor command was sent, and no stop after it
-  std::chrono::steady_clock::time_point last_motor_command_;
+  /** Unlike the node's clock, it does not jump or follow simulation time. */
+  rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
+  rclcpp::Time last_motor_command_{0, 0, RCL_STEADY_TIME};
   void motorCommanded();
   /** Brakes with the speed controller. Below its minimum speed the VESC releases the motor. */
   void stopMotor();

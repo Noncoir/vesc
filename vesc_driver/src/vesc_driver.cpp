@@ -156,9 +156,9 @@ void VescDriver::timerCallback()
       driver_mode_ = MODE_OPERATING;
     }
   } else if (driver_mode_ == MODE_OPERATING) {
-    const std::chrono::duration<double> age = std::chrono::steady_clock::now() - last_motor_command_;
-    if (motor_active_ && command_timeout_ > 0.0 && age.count() > command_timeout_) {
-      RCLCPP_WARN(get_logger(), "No motor command for %.2f s, stopping the motor.", age.count());
+    const double age = (steady_clock_.now() - last_motor_command_).seconds();
+    if (motor_active_ && command_timeout_ > 0.0 && age > command_timeout_) {
+      RCLCPP_WARN(get_logger(), "No motor command for %.2f s, stopping the motor.", age);
       stopMotor();
     }
     // poll for vesc state (telemetry)
@@ -174,7 +174,7 @@ void VescDriver::timerCallback()
 void VescDriver::motorCommanded()
 {
   motor_active_ = true;
-  last_motor_command_ = std::chrono::steady_clock::now();
+  last_motor_command_ = steady_clock_.now();
 }
 
 void VescDriver::stopMotor()
