@@ -29,9 +29,11 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
 target_link_libraries(${PROJECT_NAME}
   ${CMAKE_THREAD_LIBS_INIT}
 )
-rclcpp_components_register_node(${PROJECT_NAME}
-  PLUGIN vesc_driver::VescDriver
-  EXECUTABLE ${PROJECT_NAME}_node
+rclcpp_components_register_nodes(${PROJECT_NAME} "vesc_driver::VescDriver")
+
+# Its own main, so that the process ends with an error when the VESC is lost.
+ament_auto_add_executable(${PROJECT_NAME}_node
+  src/vesc_driver_main.cpp
 )
 
 ament_auto_add_executable(
