@@ -61,11 +61,18 @@ class VescDriver
   : public rclcpp::Node
 {
 public:
+  /**
+   * Connects to the VESC.
+   *
+   * @throw SerialException when the port cannot be opened. While the node spins, its timer throws
+   * std::runtime_error when the port is lost.
+   */
   explicit VescDriver(const rclcpp::NodeOptions & options);
 
+  /** Stops the motor if a motor command is still active. */
+  ~VescDriver() override;
+
 private:
-  // interface to the VESC
-  VescInterface vesc_;
   void vescPacketCallback(const std::shared_ptr<VescPacket const> & packet);
   void vescErrorCallback(const std::string & error);
 
@@ -93,10 +100,14 @@ private:
   CommandLimit position_limit_;
   CommandLimit servo_limit_;
 
+  /** Returns false, and logs an error, for NaN and infinity. Clipping lets NaN through. */
+  bool isFinite(const char * name, double value);
+
   // ROS services
   rclcpp::Publisher<VescStateStamped>::SharedPtr state_pub_;
   rclcpp::Publisher<VescImuStamped>::SharedPtr imu_pub_;
   rclcpp::Publisher<Imu>::SharedPtr imu_std_pub_;
+  std::string imu_frame_;
 
   rclcpp::Publisher<Float64>::SharedPtr servo_sensor_pub_;
   rclcpp::SubscriptionBase::SharedPtr duty_cycle_sub_;
@@ -132,6 +143,16 @@ private:
   int fw_version_major_;                ///< firmware major version reported by vesc
   int fw_version_minor_;                ///< firmware minor version reported by vesc
 
+  // stop when the motor commands stop
+  double command_timeout_;              ///< in s, 0 is off
+  bool motor_active_{false};            ///< a motor command was sent, and no stop after it
+  /** Unlike the node's clock, it does not jump or follow simulation time. */
+  rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
+  rclcpp::Time last_motor_command_{0, 0, RCL_STEADY_TIME};
+  void motorCommanded();
+  /** Brakes with the speed controller. Below its minimum speed the VESC releases the motor. */
+  void stopMotor();
+
   // ROS callbacks
   void brakeCallback(const Float64::SharedPtr brake);
   void currentCallback(const Float64::SharedPtr current);
@@ -140,6 +161,10 @@ private:
   void servoCallback(const Float64::SharedPtr servo);
   void speedCallback(const Float64::SharedPtr speed);
   void timerCallback();
+
+  // Interface to the VESC. The last member: its thread calls vescPacketCallback, so it must end
+  // before the publishers are destroyed.
+  VescInterface vesc_;
 };
 
 }  // namespace vesc_driver

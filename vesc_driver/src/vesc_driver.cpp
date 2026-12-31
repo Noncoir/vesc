@@ -39,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include "vesc_driver/fault_names.hpp"
@@ -52,12 +53,10 @@ using std_msgs::msg::Float64;
 using vesc_msgs::msg::VescStateStamped;
 using sensor_msgs::msg::Imu;
 
+constexpr double STANDARD_GRAVITY = 9.80665;  // m/s^2
+
 VescDriver::VescDriver(const rclcpp::NodeOptions & options)
 : rclcpp::Node("vesc_driver", options),
-  vesc_(
-    std::string(),
-    std::bind(&VescDriver::vescPacketCallback, this, _1),
-    std::bind(&VescDriver::vescErrorCallback, this, _1)),
   duty_cycle_limit_(this, "duty_cycle", -1.0, 1.0),
   current_limit_(this, "current"),
   brake_limit_(this, "brake"),
@@ -66,29 +65,35 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   servo_limit_(this, "servo", 0.0, 1.0),
   driver_mode_(MODE_INITIALIZING),
   fw_version_major_(-1),
-  fw_version_minor_(-1)
+  fw_version_minor_(-1),
+  vesc_(
+    std::string(),
+    std::bind(&VescDriver::vescPacketCallback, this, _1),
+    std::bind(&VescDriver::vescErrorCallback, this, _1))
 {
+  command_timeout_ = declare_parameter<double>("command_timeout", 0.5);
+  if (!std::isfinite(command_timeout_) || command_timeout_ < 0.0) {
+    throw std::invalid_argument("Parameter command_timeout must be 0 (off) or above.");
+  }
+
   // get vesc serial port address
   std::string port = declare_parameter<std::string>("port", "");
-
-  // attempt to connect to the serial port
-  try {
-    vesc_.connect(port);
-  } catch (SerialException e) {
-    RCLCPP_FATAL(get_logger(), "Failed to connect to the VESC, %s.", e.what());
-    rclcpp::shutdown();
-    return;
-  }
 
   // create vesc state (telemetry) publisher
   state_pub_ = create_publisher<VescStateStamped>("sensors/core", rclcpp::QoS{10});
   imu_pub_ = create_publisher<VescImuStamped>("sensors/imu", rclcpp::QoS{10});
   imu_std_pub_ = create_publisher<Imu>("sensors/imu/raw", rclcpp::QoS{10});
+  // frame of the VESC's axes, for both IMU messages
+  imu_frame_ = declare_parameter<std::string>("imu_frame", "vesc_imu");
 
   // since vesc state does not include the servo position, publish the commanded
   // servo position as a "sensor"
   servo_sensor_pub_ = create_publisher<Float64>(
     "sensors/servo_position_command", rclcpp::QoS{10});
+
+  // Connect after creating the publishers: the first packet can arrive at once. Throws a
+  // SerialException on failure.
+  vesc_.connect(port);
 
   // subscribe to motor and servo command topics
   duty_cycle_sub_ = create_subscription<Float64>(
@@ -113,13 +118,19 @@ VescDriver::VescDriver(const rclcpp::NodeOptions & options)
   timer_ = create_wall_timer(20ms, std::bind(&VescDriver::timerCallback, this));
 }
 
+VescDriver::~VescDriver()
+{
+  if (motor_active_) {
+    stopMotor();
+  }
+}
+
 /* TODO or TO-THINKABOUT LIST
   - what should we do on startup? send brake or zero command?
   - what to do if the vesc interface gives an error?
   - check version number against know compatable?
   - should we wait until we receive telemetry before sending commands?
   - should we track the last motor command
-  - what to do if no motor command received recently?
   - what to do if no servo command received recently?
   - what is the motor safe off state (0 current?)
   - what to do if a command parameter is out of range, ignore?
@@ -130,9 +141,7 @@ void VescDriver::timerCallback()
 {
   // VESC interface should not unexpectedly disconnect, but test for it anyway
   if (!vesc_.isConnected()) {
-    RCLCPP_FATAL(get_logger(), "Unexpectedly disconnected from serial port.");
-    rclcpp::shutdown();
-    return;
+    throw std::runtime_error("Unexpectedly disconnected from the serial port.");
   }
 
   /*
@@ -155,6 +164,11 @@ void VescDriver::timerCallback()
       driver_mode_ = MODE_OPERATING;
     }
   } else if (driver_mode_ == MODE_OPERATING) {
+    const double age = (steady_clock_.now() - last_motor_command_).seconds();
+    if (motor_active_ && command_timeout_ > 0.0 && age > command_timeout_) {
+      RCLCPP_WARN(get_logger(), "No motor command for %.2f s, stopping the motor.", age);
+      stopMotor();
+    }
     // poll for vesc state (telemetry)
     vesc_.requestState();
     // poll for vesc imu
@@ -166,6 +180,18 @@ void VescDriver::timerCallback()
   }
 }
 
+void VescDriver::motorCommanded()
+{
+  motor_active_ = true;
+  last_motor_command_ = steady_clock_.now();
+}
+
+void VescDriver::stopMotor()
+{
+  motor_active_ = false;
+  vesc_.setSpeed(0.0);
+}
+
 void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & packet)
 {
   if (packet->name() == "Values") {
@@ -175,6 +201,8 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     auto state_msg = VescStateStamped();
     state_msg.header.stamp = now();
 
+    state_msg.state.temp_fet = values->temp_fet();
+    state_msg.state.temp_motor = values->temp_motor();
     state_msg.state.voltage_input = values->v_in();
     state_msg.state.current_motor = values->avg_motor_current();
     state_msg.state.current_input = values->avg_input_current();
@@ -224,7 +252,8 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     auto imu_msg = VescImuStamped();
     auto std_imu_msg = Imu();
     imu_msg.header.stamp = now();
-    std_imu_msg.header.stamp = now();
+    imu_msg.header.frame_id = imu_frame_;
+    std_imu_msg.header = imu_msg.header;
 
     imu_msg.imu.ypr.x = imuData->roll();
     imu_msg.imu.ypr.y = imuData->pitch();
@@ -247,13 +276,14 @@ void VescDriver::vescPacketCallback(const std::shared_ptr<VescPacket const> & pa
     imu_msg.imu.orientation.y = imuData->q_y();
     imu_msg.imu.orientation.z = imuData->q_z();
 
-    std_imu_msg.linear_acceleration.x = imuData->acc_x();
-    std_imu_msg.linear_acceleration.y = imuData->acc_y();
-    std_imu_msg.linear_acceleration.z = imuData->acc_z();
+    // sensor_msgs/Imu is in m/s^2 and rad/s; the VESC reports g and deg/s
+    std_imu_msg.linear_acceleration.x = imuData->acc_x() * STANDARD_GRAVITY;
+    std_imu_msg.linear_acceleration.y = imuData->acc_y() * STANDARD_GRAVITY;
+    std_imu_msg.linear_acceleration.z = imuData->acc_z() * STANDARD_GRAVITY;
 
-    std_imu_msg.angular_velocity.x = imuData->gyr_x();
-    std_imu_msg.angular_velocity.y = imuData->gyr_y();
-    std_imu_msg.angular_velocity.z = imuData->gyr_z();
+    std_imu_msg.angular_velocity.x = imuData->gyr_x() * M_PI / 180.0;
+    std_imu_msg.angular_velocity.y = imuData->gyr_y() * M_PI / 180.0;
+    std_imu_msg.angular_velocity.z = imuData->gyr_z() * M_PI / 180.0;
 
     std_imu_msg.orientation.w = imuData->q_w();
     std_imu_msg.orientation.x = imuData->q_x();
@@ -350,8 +380,9 @@ void VescDriver::vescErrorCallback(const std::string & error)
  */
 void VescDriver::dutyCycleCallback(const Float64::SharedPtr duty_cycle)
 {
-  if (driver_mode_ == MODE_OPERATING) {
+  if (driver_mode_ == MODE_OPERATING && isFinite("duty_cycle", duty_cycle->data)) {
     vesc_.setDutyCycle(duty_cycle_limit_.clip(duty_cycle->data));
+    motorCommanded();
   }
 }
 
@@ -362,8 +393,9 @@ void VescDriver::dutyCycleCallback(const Float64::SharedPtr duty_cycle)
  */
 void VescDriver::currentCallback(const Float64::SharedPtr current)
 {
-  if (driver_mode_ == MODE_OPERATING) {
+  if (driver_mode_ == MODE_OPERATING && isFinite("current", current->data)) {
     vesc_.setCurrent(current_limit_.clip(current->data));
+    motorCommanded();
   }
 }
 
@@ -374,8 +406,9 @@ void VescDriver::currentCallback(const Float64::SharedPtr current)
  */
 void VescDriver::brakeCallback(const Float64::SharedPtr brake)
 {
-  if (driver_mode_ == MODE_OPERATING) {
+  if (driver_mode_ == MODE_OPERATING && isFinite("brake", brake->data)) {
     vesc_.setBrake(brake_limit_.clip(brake->data));
+    motorCommanded();
   }
 }
 
@@ -387,8 +420,13 @@ void VescDriver::brakeCallback(const Float64::SharedPtr brake)
  */
 void VescDriver::speedCallback(const Float64::SharedPtr speed)
 {
-  if (driver_mode_ == MODE_OPERATING) {
-    vesc_.setSpeed(speed_limit_.clip(speed->data));
+  if (driver_mode_ == MODE_OPERATING && isFinite("speed", speed->data)) {
+    const double speed_clipped = speed_limit_.clip(speed->data);
+    vesc_.setSpeed(speed_clipped);
+    motorCommanded();
+    if (speed_clipped == 0.0) {
+      motor_active_ = false;  // already a stop
+    }
   }
 }
 
@@ -398,10 +436,11 @@ void VescDriver::speedCallback(const Float64::SharedPtr speed)
  */
 void VescDriver::positionCallback(const Float64::SharedPtr position)
 {
-  if (driver_mode_ == MODE_OPERATING) {
+  if (driver_mode_ == MODE_OPERATING && isFinite("position", position->data)) {
     // ROS uses radians but VESC seems to use degrees. Convert to degrees.
     double position_deg = position_limit_.clip(position->data) * 180.0 / M_PI;
     vesc_.setPosition(position_deg);
+    motorCommanded();
   }
 }
 
@@ -410,7 +449,7 @@ void VescDriver::positionCallback(const Float64::SharedPtr position)
  */
 void VescDriver::servoCallback(const Float64::SharedPtr servo)
 {
-  if (driver_mode_ == MODE_OPERATING) {
+  if (driver_mode_ == MODE_OPERATING && isFinite("servo", servo->data)) {
     double servo_clipped(servo_limit_.clip(servo->data));
     vesc_.setServo(servo_clipped);
     // publish clipped servo value as a "sensor"
@@ -418,6 +457,17 @@ void VescDriver::servoCallback(const Float64::SharedPtr servo)
     servo_sensor_msg.data = servo_clipped;
     servo_sensor_pub_->publish(servo_sensor_msg);
   }
+}
+
+bool VescDriver::isFinite(const char * name, double value)
+{
+  if (std::isfinite(value)) {
+    return true;
+  }
+  RCLCPP_ERROR_THROTTLE(
+    get_logger(), *get_clock(), 1000, "Ignored a %s command that is not a finite number (%f).",
+    name, value);
+  return false;
 }
 
 VescDriver::CommandLimit::CommandLimit(
@@ -507,13 +557,13 @@ double VescDriver::CommandLimit::clip(double value)
 
   if (lower && value < lower) {
     RCLCPP_INFO_THROTTLE(
-      logger, clock, 10, "%s command value (%f) below minimum limit (%f), clipping.",
+      logger, clock, 1000, "%s command value (%f) below minimum limit (%f), clipping.",
       name.c_str(), value, *lower);
     return *lower;
   }
   if (upper && value > upper) {
     RCLCPP_INFO_THROTTLE(
-      logger, clock, 10, "%s command value (%f) above maximum limit (%f), clipping.",
+      logger, clock, 1000, "%s command value (%f) above maximum limit (%f), clipping.",
       name.c_str(), value, *upper);
     return *upper;
   }
