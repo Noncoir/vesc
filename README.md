@@ -15,3 +15,9 @@ This is a ROS2 implementation of the ROS1 driver using the new serial driver loc
 5. Build the packages `colcon build`
 6. `ros2 launch vesc_driver vesc_driver_node.launch.py`
 7. If prompted "permission denied" on the serial port: `sudo chmod 777 /dev/ttyACM0`
+
+## Test without a VESC
+
+`colcon test --packages-select vesc_driver` runs the compiled driver against a simulated VESC on a
+virtual serial port (`vesc_driver/test/fake_vesc.py`). To add a test, add a `test_*.py` file to
+`vesc_driver/test`.
