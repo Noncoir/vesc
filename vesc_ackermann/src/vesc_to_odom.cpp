@@ -34,6 +34,8 @@
 #include <vesc_msgs/msg/vesc_state_stamped.hpp>
 
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace vesc_ackermann
@@ -44,6 +46,17 @@ using nav_msgs::msg::Odometry;
 using std::placeholders::_1;
 using std_msgs::msg::Float64;
 using vesc_msgs::msg::VescStateStamped;
+
+namespace
+{
+
+/** Difference between two values of a counter that wraps around. */
+int32_t countsSince(int32_t now, int32_t before)
+{
+  return static_cast<int32_t>(static_cast<uint32_t>(now) - static_cast<uint32_t>(before));
+}
+
+}  // namespace
 
 VescToOdom::VescToOdom(const rclcpp::NodeOptions & options)
 : Node("vesc_to_odom_node", options),
@@ -98,11 +111,6 @@ VescToOdom::VescToOdom(const rclcpp::NodeOptions & options)
 
 void VescToOdom::vescStateCallback(const VescStateStamped::SharedPtr state)
 {
-  // check that we have a last servo command if we are depending on it for angular velocity
-  if (use_servo_cmd_ && !last_servo_cmd_) {
-    return;
-  }
-
   // convert to engineering units
   double current_speed = (state->state.speed - speed_to_erpm_offset_) / speed_to_erpm_gain_;
   if (std::fabs(current_speed) < 0.05) {
@@ -110,8 +118,11 @@ void VescToOdom::vescStateCallback(const VescStateStamped::SharedPtr state)
   }
   double current_steering_angle(0.0), current_angular_velocity(0.0);
   if (use_servo_cmd_) {
-    current_steering_angle =
-      (last_servo_cmd_->data - steering_to_servo_offset_) / steering_to_servo_gain_;
+    // straight until the first servo command
+    if (last_servo_cmd_) {
+      current_steering_angle =
+        (last_servo_cmd_->data - steering_to_servo_offset_) / steering_to_servo_gain_;
+    }
     current_angular_velocity = current_speed * tan(current_steering_angle) / wheelbase_;
   }
 
@@ -120,18 +131,24 @@ void VescToOdom::vescStateCallback(const VescStateStamped::SharedPtr state)
     last_state_ = state;
   }
 
-  // calc elapsed time
-  auto dt = rclcpp::Time(state->header.stamp) - rclcpp::Time(last_state_->header.stamp);
+  // The distance comes from the VESC's counters, so lost messages and slow driving do not matter.
+  // One electrical turn is 6 counts, and speed_to_erpm_gain is 60 electrical turns per meter.
+  int32_t counts = countsSince(state->state.displacement, last_state_->state.displacement);
+  const int32_t total =
+    countsSince(state->state.distance_traveled, last_state_->state.distance_traveled);
+  if (total < std::abs(static_cast<int64_t>(counts))) {
+    RCLCPP_WARN(get_logger(), "The VESC's counters were reset. The last movement is lost.");
+    counts = 0;
+  }
+  const double distance = counts * 10.0 / speed_to_erpm_gain_;
 
   /** @todo could probably do better propigating odometry, e.g. trapezoidal integration */
 
   // propigate odometry
-  double x_dot = current_speed * cos(yaw_);
-  double y_dot = current_speed * sin(yaw_);
-  x_ += x_dot * dt.seconds();
-  y_ += y_dot * dt.seconds();
+  x_ += distance * cos(yaw_);
+  y_ += distance * sin(yaw_);
   if (use_servo_cmd_) {
-    yaw_ += current_angular_velocity * dt.seconds();
+    yaw_ += distance * tan(current_steering_angle) / wheelbase_;
   }
 
   // save state for next time
@@ -187,7 +204,10 @@ void VescToOdom::vescStateCallback(const VescStateStamped::SharedPtr state)
 
 void VescToOdom::servoCmdCallback(const Float64::SharedPtr servo)
 {
-  last_servo_cmd_ = servo;
+  // NaN would stay in the pose forever
+  if (std::isfinite(servo->data)) {
+    last_servo_cmd_ = servo;
+  }
 }
 
 }  // namespace vesc_ackermann

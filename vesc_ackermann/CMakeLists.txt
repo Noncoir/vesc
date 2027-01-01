@@ -40,6 +40,12 @@ rclcpp_components_register_node(${PROJECT_NAME}
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_vesc_ackermann test
+    ENV VESC_TO_ODOM_NODE=$<TARGET_FILE:vesc_to_odom_node>
+    APPEND_LIBRARY_DIRS $<TARGET_FILE_DIR:${PROJECT_NAME}>
+  )
 endif()
 
 ament_auto_package(
